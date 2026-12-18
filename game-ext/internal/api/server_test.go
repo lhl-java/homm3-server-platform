@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lhl-java/homm3-server-platform/game-ext/internal/auth"
 	"github.com/lhl-java/homm3-server-platform/game-ext/internal/catalog"
 	"github.com/lhl-java/homm3-server-platform/game-ext/internal/config"
 	"github.com/lhl-java/homm3-server-platform/game-ext/internal/payment"
@@ -369,5 +370,50 @@ func TestCustomPVETemplateBoundsAndProdFailClosed(t *testing.T) {
 	})
 	if !found {
 		t.Fatalf("template %s missing after backup/restore", tr.Template.Code)
+	}
+
+	// Verify signed BattleTicket propagates full PVETemplateParams to server-battle.
+	rmRec := doJSON(t, srv, http.MethodPost, "/api/v1/rooms/create", tok, map[string]any{
+		"mode": "pve_coop", "template_code": tr.Template.Code,
+	}, nil)
+	if rmRec.Code != http.StatusOK {
+		t.Fatalf("create room with template failed: %s", rmRec.Body.String())
+	}
+	var rmResp struct {
+		BattleTicket string `json:"battle_ticket"`
+	}
+	_ = json.Unmarshal(rmRec.Body.Bytes(), &rmResp)
+	claims, err := auth.VerifyToken[auth.BattleTicket](rmResp.BattleTicket, "test-secret-123")
+	if err != nil || claims.Template == nil || claims.Template.HPMult != 2.0 || claims.Template.Personality != "feinter" {
+		t.Fatalf("expected ticket to embed template params, err=%v claims=%+v", err, claims)
+	}
+
+	// Verify Apple/Google prod auth fail-closed & prod ad reward signature + perm_no_ad_card bypass.
+	for _, ch := range []string{"apple", "google"} {
+		r := doJSON(t, prodSrv, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+			"channel": ch, "platform": "mobile", "code": "tok",
+		}, nil)
+		if r.Code != http.StatusUnauthorized {
+			t.Fatalf("expected prod %s auth without credentials to fail closed (401), got %d", ch, r.Code)
+		}
+	}
+	adProdSrv, _ := newTestServer(t, func(c *config.Config) {
+		c.PayMode = "prod"
+		c.AdRewardEnabled = true
+		c.AdCallbackSecret = "ad-sec-123"
+	})
+	webTok, webID := loginTestUser(t, adProdSrv, "webgl_guest", "webgl", "ad_u1", "云游仙客")
+	unsignedAd := doJSON(t, adProdSrv, http.MethodPost, "/api/v1/ads/reward/claim", webTok, map[string]any{"placement": "bonus", "nonce": "n1"}, nil)
+	if unsignedAd.Code != http.StatusBadRequest {
+		t.Fatalf("expected unsigned prod ad reward rejected (400), got %d: %s", unsignedAd.Code, unsignedAd.Body.String())
+	}
+	goodSig := SignAdRewardPayload(webID, "bonus", "n1", "ad-sec-123")
+	signedAd := doJSON(t, adProdSrv, http.MethodPost, "/api/v1/ads/reward/claim", webTok, map[string]any{"placement": "bonus", "nonce": "n1", "signature": goodSig}, nil)
+	if signedAd.Code != http.StatusOK {
+		t.Fatalf("expected signed prod ad reward accepted (200), got %d: %s", signedAd.Code, signedAd.Body.String())
+	}
+	replayAd := doJSON(t, adProdSrv, http.MethodPost, "/api/v1/ads/reward/claim", webTok, map[string]any{"placement": "bonus", "nonce": "n1", "signature": goodSig}, nil)
+	if replayAd.Code != http.StatusBadRequest {
+		t.Fatalf("expected replayed ad nonce rejected (400), got %d", replayAd.Code)
 	}
 }

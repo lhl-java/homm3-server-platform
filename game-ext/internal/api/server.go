@@ -541,6 +541,12 @@ func (s *Server) handleTravelogueClaim(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func SignAdRewardPayload(playerID, placement, nonce, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(playerID + "|" + placement + "|" + nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Server) handleAdRewardClaim(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
@@ -555,6 +561,15 @@ func (s *Server) handleAdRewardClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "ad_reward_disabled", "rewarded video is disabled by policy on this platform")
 		return
 	}
+	var req struct {
+		Placement string `json:"placement"`
+		Nonce     string `json:"nonce"`
+		Signature string `json:"signature"`
+	}
+	_ = s.decodeJSON(r, &req)
+	if req.Placement == "" {
+		req.Placement = "voluntary_festival_bonus"
+	}
 	now := s.nowFn()
 	year, week := now.ISOWeek()
 	weekKey := fmt.Sprintf("%d-W%02d", year, week)
@@ -564,6 +579,25 @@ func (s *Server) handleAdRewardClaim(w http.ResponseWriter, r *http.Request) {
 		p := store.GetOrCreatePlayer(st, claims.PlayerID, claims.DisplayName, claims.Channel, claims.Platform, now)
 		owned := store.EffectiveOwnedMap(p)
 		skippedByCard = owned["perm_no_ad_card"]
+		// In prod mode, non-cardholders must present a signed ad-network callback token + fresh nonce.
+		if s.cfg.PayMode != "sandbox" && !skippedByCard {
+			if s.cfg.AdCallbackSecret == "" {
+				return errors.New("prod ad reward misconfigured: DAO_AD_CALLBACK_SECRET required")
+			}
+			sig := firstNonEmpty(req.Signature, r.Header.Get("X-Ad-Signature"))
+			if req.Nonce == "" || sig == "" {
+				return errors.New("signed ad callback nonce and signature required")
+			}
+			expected := SignAdRewardPayload(claims.PlayerID, req.Placement, req.Nonce, s.cfg.AdCallbackSecret)
+			if !hmac.Equal([]byte(strings.ToLower(sig)), []byte(expected)) {
+				return errors.New("invalid ad reward callback signature")
+			}
+			nonceKey := "ad:" + req.Nonce
+			if _, used := st.UsedNonces[nonceKey]; used {
+				return errors.New("ad reward nonce replay detected")
+			}
+			st.UsedNonces[nonceKey] = now.Unix()
+		}
 		if p.WeeklyAdClaims == nil {
 			p.WeeklyAdClaims = map[string]int{}
 		}
@@ -574,16 +608,26 @@ func (s *Server) handleAdRewardClaim(w http.ResponseWriter, r *http.Request) {
 		usedCount = p.WeeklyAdClaims[weekKey]
 		return nil
 	}); err != nil {
-		writeErr(w, http.StatusTooManyRequests, "weekly_cap_reached", err.Error())
+		status := http.StatusTooManyRequests
+		if strings.Contains(err.Error(), "signature") || strings.Contains(err.Error(), "nonce") || strings.Contains(err.Error(), "misconfigured") {
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, "ad_reward_rejected", err.Error())
 		return
 	}
+	s.store.AppendAudit(store.AuditEvent{
+		Action:   "ad.reward_claimed",
+		ActorID:  claims.PlayerID,
+		Detail:   fmt.Sprintf("placement=%s skipped_by_card=%v weekly=%d/%d", req.Placement, skippedByCard, usedCount, pol.WeeklyRewardedVideoCap),
+		RemoteIP: middleware.ClientIP(r),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"skipped_by_no_ad":  skippedByCard,
-		"weekly_used":       usedCount,
-		"weekly_cap":        pol.WeeklyRewardedVideoCap,
-		"reward_cosmetic":   "festival_firework_token",
-		"combat_bonus":      0,
+		"ok":               true,
+		"skipped_by_no_ad": skippedByCard,
+		"weekly_used":      usedCount,
+		"weekly_cap":       pol.WeeklyRewardedVideoCap,
+		"reward_cosmetic":  "festival_firework_token",
+		"combat_bonus":     0,
 	})
 }
 
@@ -731,6 +775,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		Role:            "host",
 		Mode:            room.Mode,
 		TemplateCode:    room.TemplateCode,
+		Template:        toTicketTemplate(tplCopy),
 		HostDLCIDs:      room.HostDLCIDs,
 		TrialCosmeticID: trialID,
 		Nonce:           auth.RandomNonce(6),
@@ -768,6 +813,7 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
 	now := s.nowFn()
 	var room *store.RoomRecord
 	var trialID string
+	var tplCopy *store.PVETemplate
 	if err := s.store.Update(func(st *store.Snapshot) error {
 		rm, ok := st.Rooms[req.RoomID]
 		if !ok {
@@ -783,6 +829,12 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
 		if p.ActiveTrial != nil && p.ActiveTrial.Active {
 			trialID = p.ActiveTrial.SKUID
 		}
+		if rm.TemplateCode != "" {
+			if t, ok2 := st.Templates[rm.TemplateCode]; ok2 {
+				tc := *t
+				tplCopy = &tc
+			}
+		}
 		cp := *rm
 		room = &cp
 		return nil
@@ -797,6 +849,7 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request) {
 		Role:            "member",
 		Mode:            room.Mode,
 		TemplateCode:    room.TemplateCode,
+		Template:        toTicketTemplate(tplCopy),
 		HostDLCIDs:      room.HostDLCIDs, // Host DLC shared to all 4 room members!
 		TrialCosmeticID: trialID,
 		Nonce:           auth.RandomNonce(6),
@@ -943,4 +996,22 @@ func firstNonEmpty(a, b string) string {
 		return strings.TrimSpace(a)
 	}
 	return strings.TrimSpace(b)
+}
+
+func toTicketTemplate(t *store.PVETemplate) *auth.PVETemplateParams {
+	if t == nil {
+		return nil
+	}
+	return &auth.PVETemplateParams{
+		Code:          t.Code,
+		Name:          t.Name,
+		Personality:   t.Personality,
+		HPMult:        t.HPMult,
+		SpeedMult:     t.SpeedMult,
+		SpawnRateMult: t.SpawnRateMult,
+		FeintFreq:     t.FeintFreq,
+		EnableLLM:     t.EnableLLM,
+		EnableEaster:  t.EnableEaster,
+		RewardCapMult: t.RewardCapMult,
+	}
 }

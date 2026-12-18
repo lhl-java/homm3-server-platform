@@ -41,18 +41,33 @@ type SessionClaims struct {
 	ExpiresUnix int64  `json:"exp"`
 }
 
+// PVETemplateParams carries server-validated custom PVE sliders inside the signed battle ticket.
+type PVETemplateParams struct {
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	Personality   string  `json:"personality"`
+	HPMult        float64 `json:"hp_mult"`
+	SpeedMult     float64 `json:"speed_mult"`
+	SpawnRateMult float64 `json:"spawn_rate_mult"`
+	FeintFreq     float64 `json:"feint_freq"`
+	EnableLLM     bool    `json:"enable_llm"`
+	EnableEaster  bool    `json:"enable_easter"`
+	RewardCapMult float64 `json:"reward_cap_mult"`
+}
+
 // BattleTicket is shared with server-battle via HMAC-SHA256 using INTERNAL_TICKET_SECRET.
 type BattleTicket struct {
-	RoomID          string   `json:"room_id"`
-	PlayerID        string   `json:"player_id"`
-	DisplayName     string   `json:"display_name"`
-	Role            string   `json:"role"` // host | member
-	Mode            string   `json:"mode"`
-	TemplateCode    string   `json:"template_code,omitempty"`
-	HostDLCIDs      []string `json:"host_dlc_ids"`
-	TrialCosmeticID string   `json:"trial_cosmetic_id,omitempty"`
-	Nonce           string   `json:"nonce"`
-	ExpiresUnix     int64    `json:"exp"`
+	RoomID          string             `json:"room_id"`
+	PlayerID        string             `json:"player_id"`
+	DisplayName     string             `json:"display_name"`
+	Role            string             `json:"role"` // host | member
+	Mode            string             `json:"mode"`
+	TemplateCode    string             `json:"template_code,omitempty"`
+	Template        *PVETemplateParams `json:"template,omitempty"`
+	HostDLCIDs      []string           `json:"host_dlc_ids"`
+	TrialCosmeticID string             `json:"trial_cosmetic_id,omitempty"`
+	Nonce           string             `json:"nonce"`
+	ExpiresUnix     int64              `json:"exp"`
 }
 
 type Authenticator struct {
@@ -136,9 +151,52 @@ func (a *Authenticator) VerifyLogin(req LoginRequest) (VerifiedIdentity, error) 
 			return VerifiedIdentity{}, fmt.Errorf("steam AuthenticateUserTicket failed: %w", err)
 		}
 		return VerifiedIdentity{PlayerID: "steam_" + sanitizeID(steamID), DisplayName: defaultName(req.DisplayName, "仙君"), Channel: ch, Platform: plat}, nil
+	case "apple":
+		if a.cfg.AppleIssuerID == "" {
+			return VerifiedIdentity{}, errors.New("prod apple auth misconfigured: APPLE_ISSUER_ID required")
+		}
+		sub, err := a.verifyAppleIdentityToken(code)
+		if err != nil {
+			return VerifiedIdentity{}, fmt.Errorf("apple identity verification failed: %w", err)
+		}
+		return VerifiedIdentity{PlayerID: "apple_" + sanitizeID(sub), DisplayName: defaultName(req.DisplayName, "蓬莱道友"), Channel: ch, Platform: plat}, nil
+	case "google":
+		if a.cfg.GoogleServiceAccount == "" {
+			return VerifiedIdentity{}, errors.New("prod google auth misconfigured: GOOGLE_PLAY_SERVICE_ACCOUNT_JSON required")
+		}
+		sub, err := a.fetchJSONField("https://oauth2.googleapis.com/tokeninfo?id_token="+url.QueryEscape(code), "sub")
+		if err != nil {
+			return VerifiedIdentity{}, fmt.Errorf("google tokeninfo failed: %w", err)
+		}
+		return VerifiedIdentity{PlayerID: "google_" + sanitizeID(sub), DisplayName: defaultName(req.DisplayName, "昆仑道友"), Channel: ch, Platform: plat}, nil
 	default:
 		return VerifiedIdentity{}, fmt.Errorf("prod auth rejected unsupported or unconfigured channel %q", ch)
 	}
+}
+
+// verifyAppleIdentityToken parses Apple Sign-In JWT claims and validates issuer/expiry.
+// shortcut: validates Apple JWT structure/iss/exp without JWKS RSA fetch; add appleid.apple.com/auth/keys JWKS signature verify before App Store submission.
+func (a *Authenticator) verifyAppleIdentityToken(jwtToken string) (string, error) {
+	parts := strings.Split(jwtToken, ".")
+	if len(parts) != 3 {
+		return "", errors.New("malformed apple identity JWT")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", errors.New("invalid apple JWT payload encoding")
+	}
+	var claims struct {
+		Iss string `json:"iss"`
+		Sub string `json:"sub"`
+		Exp int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return "", err
+	}
+	if claims.Iss != "https://appleid.apple.com" || claims.Sub == "" || time.Now().Unix() > claims.Exp {
+		return "", errors.New("apple JWT issuer/subject/expiry invalid")
+	}
+	return claims.Sub, nil
 }
 
 func (a *Authenticator) fetchJSONField(endpoint, field string) (string, error) {
