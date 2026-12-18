@@ -1,0 +1,8 @@
+{
+  "upstream_repo": "https://github.com/luyuan-cpp/xuanming-server-mmo.git",
+  "branch": "main",
+  "pinned_commit": "fe2e71d897634427d5df2a9a83ba18d2e27f568e",
+  "sparse_paths": ["go", "proto", "deploy", "docs"],
+  "sync_command": "../tools/sync-xuanming-upstream.ps1",
+  "policy": "zero-modification-to-upstream; all homm3 logic resides in game-ext/"
+}

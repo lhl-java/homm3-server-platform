@@ -1,0 +1,15 @@
+# Upstream repo is synced reproducibly via ../tools/sync-xuanming-upstream.ps1 (zero modification)
+/upstream/
+
+# Runtime & Build artifacts
+/bin/
+/data/
+*.db
+*.db-wal
+*.db-shm
+coverage/
+*.out
+.env
+.env.*
+*.key
+*.pem
